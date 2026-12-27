@@ -1,7 +1,9 @@
 package lysis;
 
+import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
-import java.io.UnsupportedEncodingException;
 import java.util.LinkedList;
 
 import lysis.builder.MethodParser;
@@ -86,7 +88,7 @@ public class Lysis {
 		NodeRewriter rewriter = new NodeRewriter(ngraph);
 		rewriter.rewrite();
 
-		NodeAnalysis.CollapseArrayReferences(ngraph);
+		NodeAnalysis.CollapseArrayReferences(ngraph, false);
 
 		// Propagate type information.
 		ForwardTypePropagation ftypes = new ForwardTypePropagation(ngraph);
@@ -100,7 +102,8 @@ public class Lysis {
 		btypes.propagate();
 
 		// Try this again now that we have type information.
-		NodeAnalysis.CollapseArrayReferences(ngraph);
+		NodeAnalysis.CollapseArrayReferences(ngraph, false);
+		NodeAnalysis.CollapseArrayReferences(ngraph, true);
 
 		ftypes.propagate();
 		btypes.propagate();
@@ -141,17 +144,15 @@ public class Lysis {
 	 * @param args
 	 */
 	public static void main(String[] args) {
-		if (args.length < 1) {
-			System.err.println("usage: <file.smx> or <file.amxx> or <file.amx>");
-			return;
-		}
+		// Functions with thousands of blocks need more than the default stack size.
+		new Thread(null, () -> decompile(args), "main", 8 << 20).start();
+	}
 
-		PrintStream sysout;
-		try {
-			sysout = new PrintStream(System.out, true, "UTF-8");
-			System.setOut(sysout);
-		} catch (UnsupportedEncodingException e2) {
-			e2.printStackTrace();
+	private static void decompile(String[] args) {
+		// Don't overwrite a plugin if several of them were passed.
+		if (args.length < 1 || args.length > 1 && args[1].matches("(?i).*\\.(smx|amxx|amx)")) {
+			System.err.println("usage: <file.smx> or <file.amxx> or <file.amx> [output file]");
+			return;
 		}
 
 		String path = args[0];
@@ -168,8 +169,16 @@ public class Lysis {
 			return;
 		}
 
-		// DataOutputStream dOut = new DataOutputStream(System.out);
+		// PowerShell garbles redirected UTF-8 text, so support writing the file directly.
+		try (PrintStream out = new PrintStream(args.length > 1 ? new FileOutputStream(args[1]) : System.out, false,
+				"UTF-8")) {
+			DumpFile(file, out);
+		} catch (IOException e) {
+			e.printStackTrace();
+		}
+	}
 
+	public static void DumpFile(PawnFile file, PrintStream out) throws IOException {
 		// Parse methods for calls and globals which don't have debug info attached.
 		for (int i = 0; i < file.functions().length; i++) {
 			Function fun = file.functions()[i];
@@ -177,35 +186,36 @@ public class Lysis {
 				PreprocessMethod(file, fun);
 			} catch (Throwable e) {
 				e.printStackTrace();
-				System.out.println("");
-				System.out.println("/* ERROR PREPROCESSING! " + e.getMessage() + " */");
-				System.out.println(" function \"" + fun.name() + "\" (number " + i + ")");
+				out.println("");
+				out.println("/* ERROR PREPROCESSING! " + e.getMessage() + " */");
+				out.println(" function \"" + fun.name() + "\" (number " + i + ")");
 			}
 		}
 
-		SourceBuilder source = new SourceBuilder(file, System.out);
-		try {
-			source.writeGlobals();
-		} catch (Exception e1) {
-			// TODO Auto-generated catch block
-			e1.printStackTrace();
-		}
-
+		// Printing the functions finds more globals, so print the functions first.
+		ByteArrayOutputStream functions = new ByteArrayOutputStream();
+		PrintStream functionsOut = new PrintStream(functions, false, "UTF-8");
+		SourceBuilder source = new SourceBuilder(file, functionsOut);
 		for (int i = 0; i < file.functions().length; i++) {
 			Function fun = file.functions()[i];
 			// #if
 			try {
 				DumpMethod(file, source, fun);
-				System.out.println("");
 			} catch (Throwable e) {
 				e.printStackTrace();
-				System.out.println("");
-				System.out.println("/* ERROR! " + e.getMessage() + " */");
-				System.out.println(" function \"" + fun.name() + "\" (number " + i + ")");
-				source = new SourceBuilder(file, System.out);
+				functionsOut.println("");
+				functionsOut.println("/* ERROR! " + e.getMessage() + " */");
+				functionsOut.println(" function \"" + fun.name() + "\" (number " + i + ")");
+				source = new SourceBuilder(file, functionsOut);
 			}
+			functionsOut.println("");
 			// #endif
 		}
+		functionsOut.flush();
+
+		file.addUnnamedArrays();
+		new SourceBuilder(file, out).writeGlobals();
+		functions.writeTo(out);
 	}
 
 }

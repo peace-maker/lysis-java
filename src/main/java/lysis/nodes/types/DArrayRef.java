@@ -5,10 +5,16 @@ import lysis.nodes.NodeVisitor;
 
 public class DArrayRef extends DBinaryNode {
 	private long shift_;
+	private boolean packed_;
 
-	public DArrayRef(DNode bas, DNode index, long shift) throws Exception {
+	public DArrayRef(DNode bas, DNode index, long shift, boolean packed) throws Exception {
 		super(bas, index);
 		shift_ = shift;
+		packed_ = packed;
+	}
+
+	public DArrayRef(DNode bas, DNode index, long shift) throws Exception {
+		this(bas, index, shift, false);
 	}
 
 	public DArrayRef(DNode bas, DNode index) throws Exception {
@@ -35,5 +41,10 @@ public class DArrayRef extends DBinaryNode {
 
 	public long shift() {
 		return shift_;
+	}
+
+	// Access to a single character of a packed array.
+	public boolean packed() {
+		return packed_;
 	}
 }

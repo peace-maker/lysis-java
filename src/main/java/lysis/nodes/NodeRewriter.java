@@ -66,15 +66,19 @@ public class NodeRewriter extends NodeVisitor {
 		SPOpcode spop;
 		switch (sysreq.nativeX().name()) {
 		case "FloatAdd":
+		case "floatadd":
 			spop = SPOpcode.add;
 			break;
 		case "FloatSub":
+		case "floatsub":
 			spop = SPOpcode.sub;
 			break;
 		case "FloatMul":
+		case "floatmul":
 			spop = SPOpcode.smul;
 			break;
 		case "FloatDiv":
+		case "floatdiv":
 			spop = SPOpcode.sdiv_alt;
 			break;
 

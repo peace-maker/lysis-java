@@ -6,8 +6,10 @@ import java.io.PrintStream;
 import lysis.PawnFile;
 import lysis.PawnFile.Automation;
 import lysis.Public;
+import lysis.amxmodx.AMXModXFile;
 import lysis.builder.structure.BlockAnalysis;
 import lysis.builder.structure.ControlBlock;
+import lysis.builder.structure.ControlType;
 import lysis.builder.structure.GotoBlock;
 import lysis.builder.structure.IfBlock;
 import lysis.builder.structure.LogicChain;
@@ -334,18 +336,88 @@ public class SourceBuilder {
 
 	private String buildArrayRef(DArrayRef aref) throws Exception {
 		String lhs = buildExpression(aref.getOperand(0));
+		if (aref.getOperand(0).type() == NodeType.Constant) {
+			long address = ((DConstant) aref.getOperand(0)).value();
+			Variable global = file_.lookupGlobal(address);
+			lhs = (global != null ? global : file_.unnamedArray(address)).name();
+		}
 		String rhs = buildExpression(aref.getOperand(1));
-		return lhs + "[" + rhs + "]";
+		return aref.packed() ? lhs + "{" + rhs + "}" : lhs + "[" + rhs + "]";
 	}
 
 	private String buildUnary(DUnary unary) throws Exception {
 		String rhs = buildExpression(unary.getOperand(0));
+		if (unary.getOperand(0).type() == NodeType.Binary)
+			rhs = "(" + rhs + ")";
 		return spop(unary.spop()) + rhs;
+	}
+
+	// Higher binds tighter.
+	private static int precedence(SPOpcode op) throws Exception {
+		switch (spop(op)) {
+		case "*":
+		case "/":
+		case "%":
+			return 8;
+		case "+":
+		case "-":
+			return 7;
+		case "<<":
+		case ">>":
+		case ">>>":
+			return 6;
+		case "&":
+			return 5;
+		case "^":
+			return 4;
+		case "|":
+			return 3;
+		case "==":
+		case "!=":
+			return 1;
+		default:
+			return 2;
+		}
+	}
+
+	private static boolean needsParentheses(DBinary binary, int operand) throws Exception {
+		if (binary.getOperand(operand).type() != NodeType.Binary)
+			return false;
+
+		SPOpcode op = binary.spop();
+		SPOpcode inner = ((DBinary) binary.getOperand(operand)).spop();
+		if (precedence(inner) != precedence(op))
+			return precedence(inner) < precedence(op);
+
+		// All operators are left-associative.
+		if (operand == 0)
+			return false;
+
+		switch (spop(op)) {
+		case "<":
+		case ">":
+		case "<=":
+		case ">=":
+			// Chained comparison |0 < a < 10|
+			return false;
+		case "+":
+		case "*":
+		case "&":
+		case "|":
+		case "^":
+			return !spop(op).equals(spop(inner));
+		default:
+			return true;
+		}
 	}
 
 	private String buildBinary(DBinary binary) throws Exception {
 		String lhs = buildExpression(binary.getOperand(0));
+		if (needsParentheses(binary, 0))
+			lhs = "(" + lhs + ")";
 		String rhs = buildExpression(binary.getOperand(1));
+		if (needsParentheses(binary, 1))
+			rhs = "(" + rhs + ")";
 		return lhs + " " + spop(binary.spop()) + " " + rhs;
 	}
 
@@ -387,7 +459,7 @@ public class SourceBuilder {
 			DLoad load = (DLoad) node;
 
 			assert (load.from().type() == NodeType.DeclareLocal || load.from().type() == NodeType.ArrayRef
-					|| load.from().type() == NodeType.Global);
+					|| load.from().type() == NodeType.Global || load.from().type() == NodeType.GenArray);
 			return buildLoadStoreRef(load.from());
 		}
 
@@ -510,7 +582,7 @@ public class SourceBuilder {
 		if (tu.isString())
 			text += dumpStringArray(var, ia.address(), 0);
 		else
-			text += dumpArray(var, ia.address(), 0);
+			text += dumpArray(var, ia.address(), 0, var.dims()[0].size(), hasText(var, ia.address(), 0, var.dims()[0].size()));
 		decreaseIndent();
 		text += indentLine("}");
 		return text;
@@ -527,6 +599,9 @@ public class SourceBuilder {
 		} else {
 			assert (ia.typeSet().numTypes() == 1);
 			tu = ia.typeSet().types(0);
+			// Functions without debug info seem to only take cells.
+			if (tu.kind() == TypeUnit.Kind.Cell)
+				tu = new TypeUnit(tu.type(), 1);
 		}
 
 		assert (tu.kind() == TypeUnit.Kind.Array);
@@ -559,7 +634,23 @@ public class SourceBuilder {
 				text += ",";
 		}
 		text += "}";
+		if (ia.typeSet().numTypes() == 0)
+			text += buildRowTableComment(ia);
 		return text;
+	}
+
+	// Without debug info only the offsets to the rows of a 2D array are left: {8,132} is [2][32].
+	private String buildRowTableComment(DInlineArray ia) {
+		long rows = ia.size() / 4;
+		if (rows < 2 || file_.int32FromData(ia.address()) != ia.size())
+			return "";
+
+		int step = file_.int32FromData(ia.address() + 4) - file_.int32FromData(ia.address());
+		for (int i = 1; i < rows; i++) {
+			if (file_.int32FromData(ia.address() + i * 4) - file_.int32FromData(ia.address() + (i - 1) * 4) != step)
+				return "";
+		}
+		return step > 0 && step % 4 == 0 ? " /* row offsets of [" + rows + "][" + (step / 4 + 1) + "] cells */" : "";
 	}
 
 	private String buildBoolean(DBoolean node) {
@@ -572,6 +663,8 @@ public class SourceBuilder {
 
 	private String buildCharacter(DCharacter node) {
 		String str = Character.valueOf(node.value()).toString();
+		str = str.replace("\\", "\\\\");
+		str = str.replace("'", "\\'");
 		str = replaceChatColorCharacters(str);
 		return "'" + str + "'";
 	}
@@ -648,6 +741,9 @@ public class SourceBuilder {
 			return "(" + buildStore((DStore) node) + ")";
 		}
 
+		case IncDec:
+			return buildIncDec((DIncDec) node);
+
 		default:
 			throw new Exception("Can't print expression: " + node.type());
 		}
@@ -689,6 +785,18 @@ public class SourceBuilder {
 		return decl;
 	}
 
+	// Multi-dimensional arrays start with the offsets of their rows. 
+	//If nothing else is copied, the array isn't initialized to anything.
+	private static boolean hasNoValues(Variable var, DInlineArray ia) {
+		long rows = 1;
+		long offsets = 0;
+		for (int i = 0; i < var.dims().length - 1; i++) {
+			rows *= var.dims()[i].size();
+			offsets += rows;
+		}
+		return offsets > 0 && ia.size() <= offsets * 4;
+	}
+
 	private void writeLocal(DDeclareLocal local) throws Exception {
 		// Don't declare arguments.
 		if (local.offset() >= 0)
@@ -707,6 +815,12 @@ public class SourceBuilder {
 				outputLine("new " + decl + ";");
 				return;
 			}
+		}
+
+		if (local.value().type() == NodeType.InlineArray
+				&& hasNoValues(local.var(), (DInlineArray) local.value())) {
+			outputLine("new " + decl + ";");
+			return;
 		}
 
 		String expr = buildExpression(local.value());
@@ -749,10 +863,10 @@ public class SourceBuilder {
 		outputLine("return " + operand + ";");
 	}
 
-	private void writeIncDec(DIncDec incdec) throws Exception {
+	private String buildIncDec(DIncDec incdec) throws Exception {
 		String lhs = buildLoadStoreRef(incdec.getOperand(0));
-		String rhs = incdec.amount() == 1 ? "++" : "--";
-		outputLine(lhs + rhs + ";");
+		String op = incdec.amount() == 1 ? "++" : "--";
+		return incdec.postfix() ? lhs + op : op + lhs;
 	}
 
 	private void writeTempName(DTempName name) throws Exception {
@@ -803,7 +917,7 @@ public class SourceBuilder {
 			break;
 
 		case IncDec:
-			writeIncDec((DIncDec) node);
+			outputLine(buildIncDec((DIncDec) node) + ";");
 			break;
 
 		case GenArray:
@@ -826,11 +940,42 @@ public class SourceBuilder {
 	private String buildLogicExpr(LogicChain.Node node) throws Exception {
 		if (node.isSubChain()) {
 			String text = buildLogicChain(node.subChain());
+			if (node.negated())
+				return "!(" + text + ")";
 			if (node.subChain().nodes().size() == 1)
 				return text;
 			return "(" + text + ")";
 		}
-		return buildExpression(node.expression());
+		String statements = "";
+		if (node.source() != null) {
+			for (NodeList.iterator iter = node.source().nodes().begin(); iter.node() != node.source().nodes().last(); iter
+					.next())
+				statements += buildInlineStatement(iter.node());
+		}
+		String text = buildExpression(node.expression());
+		if (node.negated())
+			text = node.expression().type() == NodeType.Binary ? "!(" + text + ")" : "!" + text;
+		return statements.isEmpty() ? text : "(" + statements + text + ")";
+	}
+
+	// Statements in the middle of a condition
+	// if (a && (b = c, b > 5))
+	private String buildInlineStatement(DNode node) throws Exception {
+		if (node.type() != NodeType.TempName)
+			return buildExpression(node) + ", ";
+		if (node.getOperand(0) == null)
+			return "";
+		String name = ((DTempName) node).name();
+		outputLine("new " + name + ";");
+		return name + " = " + buildExpression(node.getOperand(0)) + ", ";
+	}
+
+	private static boolean hasStatements(NodeBlock block) throws Exception {
+		for (NodeList.iterator iter = block.nodes().begin(); iter.node() != block.nodes().last(); iter.next()) {
+			if (iter.node().type() != NodeType.TempName || iter.node().getOperand(0) != null)
+				return true;
+		}
+		return false;
 	}
 
 	private String buildLogicChain(LogicChain chain) throws Exception {
@@ -845,6 +990,15 @@ public class SourceBuilder {
 	private void writeStatements(NodeBlock block) throws Exception {
 		for (NodeList.iterator iter = block.nodes().begin(); iter.more(); iter.next())
 			writeStatement(iter.node());
+	}
+
+	private static boolean isEmptyArm(ControlBlock arm) {
+		if (arm == null)
+			return true;
+		if (arm.type() != ControlType.Statement || BlockAnalysis.GetEmptyTarget(arm.source()) == null)
+			return false;
+		StatementBlock statement = (StatementBlock) arm;
+		return statement.exit() == null && isEmptyArm(statement.next());
 	}
 
 	private void writeIf(IfBlock block) throws Exception {
@@ -881,7 +1035,7 @@ public class SourceBuilder {
 			writeBlock(block.trueArm());
 			decreaseIndent();
 		}
-		if (block.falseArm() != null && BlockAnalysis.GetEmptyTarget(block.falseArm().source()) == null) {
+		if (!isEmptyArm(block.falseArm())) {
 			outputLine("}");
 			outputLine("else");
 			outputLine("{");
@@ -895,22 +1049,32 @@ public class SourceBuilder {
 	}
 
 	private void writeWhileLoop(WhileLoop loop) throws Exception {
-		String cond;
-		if (loop.logic() == null) {
+		DNode last = loop.source().nodes().last();
+		String cond = null;
+		if (loop.logic() != null)
+			cond = buildLogicChain(loop.logic());
+		else if (last.type() == NodeType.JumpCondition)
+			cond = buildExpression(last.getOperand(0));
+
+		// These run on every pass, so they cant be printed in front of the loop.
+		boolean repeated = hasStatements(loop.source());
+		if (!repeated && loop.logic() == null)
 			writeStatements(loop.source());
 
-			DNode jcc = loop.source().nodes().last();
-			if (jcc.type() == NodeType.JumpCondition)
-				cond = buildExpression(jcc.getOperand(0));
-			else
-				cond = "true";
-		} else {
-			cond = buildLogicChain(loop.logic());
-		}
-
-		outputLine("while (" + cond + ")");
+		outputLine("while (" + (repeated || cond == null ? "true" : cond) + ")");
 		outputLine("{");
 		increaseIndent();
+		if (repeated) {
+			writeStatements(loop.source());
+			if (cond != null) {
+				outputLine("if (!(" + cond + "))");
+				outputLine("{");
+				increaseIndent();
+				outputLine("break;");
+				decreaseIndent();
+				outputLine("}");
+			}
+		}
 		writeBlock(loop.body());
 		decreaseIndent();
 		outputLine("}");
@@ -1001,6 +1165,8 @@ public class SourceBuilder {
 
 	private void writeStatementBlock(StatementBlock block) throws Exception {
 		writeStatements(block.source());
+		if (block.exit() != null)
+			outputLine(block.exit() + ";");
 		if (block.next() != null)
 			writeBlock(block.next());
 	}
@@ -1184,9 +1350,85 @@ public class SourceBuilder {
 		return prepareOutputLine(first + ", ...");
 	}
 
-	private String dumpArray(Variable var, long address, int level) {
+	// Length of the text filling all cells from this address up to the next 0.
+	private int textLength(long address, int size, int minPrintable) {
+		int printable = 0;
+		for (int i = 0; i < size; i++) {
+			int cell = file_.int32FromData(address + i * 4);
+			if (cell == 0)
+				return printable >= minPrintable && !file_.stringFromData(address).contains("\uFFFD") ? i : 0;
+			if (cell >= 32 && cell <= 255 && cell != 127)
+				printable++;
+			else if ("\1\2\3\4\t\n\r".indexOf(cell) < 0)
+				return 0;
+		}
+		return 0;
+	}
+
+	// AMXX has no String tag, so text in arrays can only be recognized by its content.
+	// shortcut: misses text right after a number, use the array offsets in the code if that's needed.
+	// Rows of arrays like |new x[][] = {"a", "abc"}| have different sizes.
+	private int rowSize(Variable var, long table, int row, int level) {
+		int size = var.dims()[level].size();
+		if (size != 0)
+			return size;
+
+		long address = table + row * 4;
+		long start = address + file_.int32FromData(address);
+		if (row + 1 < var.dims()[level - 1].size())
+			return (int) (address + 4 + file_.int32FromData(address + 4) - start) / 4;
+		size = (int) (file_.nextVariable(table) - start) / 4;
+		int length = textLength(start, size, 1);
+		return length > 0 ? length + 1 : size;
+	}
+
+	private boolean hasText(Variable var, long address, int level, int size) {
+		if (!(file_ instanceof AMXModXFile) || var.tag() != null && !var.tag().name().equals("_"))
+			return false;
+
+		boolean start = true;
+		for (int i = 0; i < size; i++) {
+			long abase = address + i * 4;
+			int cell = file_.int32FromData(abase);
+			if (level < var.dims().length - 1) {
+				if (hasText(var, abase + cell, level + 1, rowSize(var, address, i, level + 1)))
+					return true;
+			} else if (start && textLength(abase, size - i, 4) > 0) {
+				return true;
+			}
+			start = cell == 0;
+		}
+		return false;
+	}
+
+	// The fields of an enum struct are printed like |"name", /* [32] */ "description"|,
+	// because the index of a field isn' visible otherwise.
+	private String dumpTextArray(long address, int size) {
+		String text = "";
+		int next = 0;
+		for (int i = 0; i < size; i++) {
+			long abase = address + i * 4;
+			int cell = file_.int32FromData(abase);
+			if (cell == 0)
+				continue;
+
+			if (!text.isEmpty())
+				text += ", ";
+			if (i != next)
+				text += "/* [" + i + "] */ ";
+
+			boolean start = i == 0 || file_.int32FromData(abase - 4) == 0;
+			int length = start ? textLength(abase, size - i, 2) : 0;
+			text += length > 0 ? buildString(file_.stringFromData(abase)) : cell;
+			i += length;
+			next = i + 1;
+		}
+		return prepareOutputLine(text.isEmpty() ? "\"\"" : text);
+	}
+
+	private String dumpArray(Variable var, long address, int level, int size, boolean hasText) {
 		if (level == var.dims().length - 1) {
-			return dumpArray(address, var.dims()[level].size());
+			return hasText ? dumpTextArray(address, size) : dumpArray(address, size);
 		}
 
 		// assert(false);
@@ -1198,7 +1440,7 @@ public class SourceBuilder {
 			long finalX = abase + inner;
 			text += prepareOutputLine("{");
 			increaseIndent();
-			text += dumpArray(var, finalX, level + 1);
+			text += dumpArray(var, finalX, level + 1, rowSize(var, address, i, level + 1), hasText);
 			decreaseIndent();
 			if (i == var.dims()[level].size() - 1)
 				text += prepareOutputLine("}");
@@ -1353,12 +1595,12 @@ public class SourceBuilder {
 			String text = decl + " " + buildType(var) + var.name();
 			if (var.dims() != null) {
 				for (int i = 0; i < var.dims().length; i++)
-					text += "[" + var.dims()[i].size() + "]";
+					text += var.dims()[i].size() == 0 ? "[]" : "[" + var.dims()[i].size() + "]";
 			}
 			outputLine(text + " =");
 			outputLine("{");
 			increaseIndent();
-			out_.print(dumpArray(var, var.address(), 0));
+			out_.print(dumpArray(var, var.address(), 0, var.dims()[0].size(), hasText(var, var.address(), 0, var.dims()[0].size())));
 			decreaseIndent();
 			outputLine("};");
 		}

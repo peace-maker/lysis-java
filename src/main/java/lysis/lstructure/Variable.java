@@ -77,6 +77,10 @@ public class Variable {
 		return dims_;
 	}
 
+	public void setDims(Dimension[] dims) {
+		dims_ = dims;
+	}
+
 	public boolean isStateVariable() {
 		return statevar_;
 	}

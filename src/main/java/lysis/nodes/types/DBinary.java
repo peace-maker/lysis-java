@@ -22,7 +22,7 @@ public class DBinary extends DBinaryNode {
 	}
 
 	@Override
-	public void accept(NodeVisitor visitor) {
+	public void accept(NodeVisitor visitor) throws Exception {
 		visitor.visit(this);
 	}
 }

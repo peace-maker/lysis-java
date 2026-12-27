@@ -23,8 +23,6 @@ import org.junit.runners.Parameterized.Parameters;
 
 import lysis.Lysis;
 import lysis.PawnFile;
-import lysis.builder.SourceBuilder;
-import lysis.lstructure.Function;
 
 @RunWith(Parameterized.class)
 public class LysisTest {
@@ -85,37 +83,8 @@ public class LysisTest {
 		PawnFile file = PawnFile.FromFile(path);
 		assertNotNull("Failed to parse file.", file);
 
-		// Parse methods for calls and globals which don't have debug info attached.
-		for (int i = 0; i < file.functions().length; i++) {
-			Function fun = file.functions()[i];
-			try {
-				Lysis.PreprocessMethod(file, fun);
-			} catch (Throwable e) {
-				out.println("");
-				out.println("/* ERROR PREPROCESSING! " + e.getMessage() + " */");
-				out.println(" function \"" + fun.name() + "\" (number " + i + ")");
-			}
-			// System.out.println(" function \"" + fun.name() + "\" (number " + i + ")");
-		}
-
-		// Dump all global variables and structures.
-		SourceBuilder source = new SourceBuilder(file, out);
-		source.writeGlobals();
-
-		// Go through all functions and try to print them.
-		for (int i = 0; i < file.functions().length; i++) {
-			Function fun = file.functions()[i];
-			try {
-				Lysis.DumpMethod(file, source, fun);
-			} catch (Throwable e) {
-				out.println("");
-				out.println("/* ERROR! " + e.getMessage() + " */");
-				out.println(" function \"" + fun.name() + "\" (number " + i + ")");
-				source = new SourceBuilder(file, out);
-			}
-			// System.out.println(" function \"" + fun.name() + "\" (number " + i + ")");
-			out.println("");
-		}
+		Lysis.DumpFile(file, out);
+		out.flush();
 
 		String result = new String(bout.toByteArray(), "UTF-8");
 

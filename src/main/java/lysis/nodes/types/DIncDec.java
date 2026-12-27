@@ -5,6 +5,7 @@ import lysis.nodes.NodeVisitor;
 
 public class DIncDec extends DUnaryNode {
 	private long amount_;
+	private boolean postfix_ = true;
 
 	public DIncDec(DNode node, int amount) throws Exception {
 		super(node);
@@ -28,5 +29,13 @@ public class DIncDec extends DUnaryNode {
 
 	public long amount() {
 		return amount_;
+	}
+
+	public void setPostfix(boolean postfix) {
+		postfix_ = postfix;
+	}
+
+	public boolean postfix() {
+		return postfix_;
 	}
 }

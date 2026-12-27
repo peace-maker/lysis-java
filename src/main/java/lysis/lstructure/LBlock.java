@@ -61,7 +61,6 @@ public class LBlock {
 
 	public void setLoopHeader(LBlock backedge) {
 		backedge_ = backedge;
-		loop_ = this;
 	}
 
 	public void setInLoop(LBlock loop) {
@@ -118,17 +117,6 @@ public class LBlock {
 
 	public LBlock getPredecessor(int predecessor) {
 		return predecessors_.get(predecessor);
-	}
-
-	public LBlock getLoopPredecessor() {
-		assert (loop_ == this);
-		assert (numPredecessors() == 2);
-		if (getPredecessor(0).id() < id()) {
-			assert (getPredecessor(1).id() >= id());
-			return getPredecessor(0);
-		}
-		assert (getPredecessor(1).id() < id());
-		return getPredecessor(1);
 	}
 
 	public LBlock[] dominators() {

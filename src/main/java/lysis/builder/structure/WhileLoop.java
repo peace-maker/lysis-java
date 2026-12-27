@@ -15,8 +15,8 @@ public class WhileLoop extends ControlBlock {
 		type_ = type;
 	}
 
-	public WhileLoop(ControlType type, LogicChain logic, ControlBlock body, ControlBlock join) {
-		super(null);
+	public WhileLoop(ControlType type, NodeBlock source, LogicChain logic, ControlBlock body, ControlBlock join) {
+		super(source);
 		body_ = body;
 		join_ = join;
 		logic_ = logic;
