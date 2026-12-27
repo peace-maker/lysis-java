@@ -1,0 +1,15 @@
+new MaxClients;
+new NULL_STRING;
+new NULL_VECTOR;
+public client_putinserver(_arg0)
+{
+	console_print(_arg0, "Hi %d", _arg0);
+	return 0;
+}
+
+public plugin_init()
+{
+	register_plugin("Compressed output", "1.0", "Someone");
+	return 0;
+}
+

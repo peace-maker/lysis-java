@@ -14,6 +14,7 @@ import java.io.PrintStream;
 import java.nio.charset.Charset;
 import java.util.Collection;
 import java.util.LinkedList;
+import java.util.concurrent.FutureTask;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -83,7 +84,13 @@ public class LysisTest {
 		PawnFile file = PawnFile.FromFile(path);
 		assertNotNull("Failed to parse file.", file);
 
-		Lysis.DumpFile(file, out);
+		// Big functions need the same stack size as in Lysis.main.
+		FutureTask<Void> dump = new FutureTask<>(() -> {
+			Lysis.DumpFile(file, out);
+			return null;
+		});
+		new Thread(null, dump, "dump", 8 << 20).start();
+		dump.get();
 		out.flush();
 
 		String result = new String(bout.toByteArray(), "UTF-8");

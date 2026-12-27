@@ -289,8 +289,12 @@ public class AMXModXFile extends PawnFile {
 			r.close();
 		}
 
+		// Some plugins are still flagged as having debug info after it was removed.
+		boolean hasDebugInfo = binary.length >= amx.hea + AMX_DEBUG_HDR.SIZE
+				&& new ExtendedDataInputStream(new ByteArrayInputStream(binary, amx.hea + 4, 2)).ReadUInt16() == AMX_DBG_MAGIC;
+
 		// Debug stuff.
-		if (amx.file_version >= MIN_DEBUG_FILE_VERSION && (amx.flags & AMX_FLAG_DEBUG) == AMX_FLAG_DEBUG) {
+		if (amx.file_version >= MIN_DEBUG_FILE_VERSION && (amx.flags & AMX_FLAG_DEBUG) == AMX_FLAG_DEBUG && hasDebugInfo) {
 			ExtendedDataInputStream r = new ExtendedDataInputStream(
 					new ByteArrayInputStream(binary, amx.hea, AMX_DEBUG_HDR.SIZE));
 			AMX_DEBUG_HDR dbg = new AMX_DEBUG_HDR();
@@ -305,9 +309,6 @@ public class AMXModXFile extends PawnFile {
 			dbg.tags = r.ReadInt16();
 			dbg.automatons = r.ReadInt16();
 			dbg.states = r.ReadInt16();
-
-			if (dbg.magic != AMX_DBG_MAGIC)
-				throw new Exception("unrecognized debug magic");
 
 			r = new ExtendedDataInputStream(
 					new ByteArrayInputStream(binary, amx.hea + AMX_DEBUG_HDR.SIZE, dbg.size - AMX_DEBUG_HDR.SIZE));
