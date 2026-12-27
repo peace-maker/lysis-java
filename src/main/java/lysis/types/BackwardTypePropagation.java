@@ -1,9 +1,12 @@
 package lysis.types;
 
 import java.nio.ByteBuffer;
+import java.util.LinkedList;
+import java.util.List;
 
 import lysis.BitConverter;
 import lysis.Public;
+import lysis.amxmodx.AMXModXFile;
 import lysis.lstructure.Argument;
 import lysis.lstructure.Function;
 import lysis.lstructure.Scope;
@@ -28,6 +31,7 @@ import lysis.nodes.types.DFloat;
 import lysis.nodes.types.DFunction;
 import lysis.nodes.types.DGenArray;
 import lysis.nodes.types.DGlobal;
+import lysis.nodes.types.DIncDec;
 import lysis.nodes.types.DJump;
 import lysis.nodes.types.DJumpCondition;
 import lysis.nodes.types.DLoad;
@@ -37,6 +41,7 @@ import lysis.nodes.types.DReturn;
 import lysis.nodes.types.DStore;
 import lysis.nodes.types.DString;
 import lysis.nodes.types.DSysReq;
+import lysis.nodes.types.DUse;
 import lysis.sourcepawn.SPOpcode;
 import lysis.types.TypeUnit.Kind;
 
@@ -154,13 +159,113 @@ public class BackwardTypePropagation extends NodeVisitor {
 		}
 	}
 
+	private boolean isGlobal(long pc, long address) {
+		return graph_.file().lookupGlobal(address) != null
+				|| graph_.file().lookupVariable(pc, address, Scope.Static) != null;
+	}
+
+	// Empty strings are too ambiguous unless the function is known to take an array or
+	// the string is stored among others.
+	// SourcePawn has a String tag, so this would just be some array of numbers there.
+	private boolean isString(long pc, long address, boolean isArray) {
+		if (graph_.file().IsMaybeString(address))
+			return true;
+		if (!(graph_.file() instanceof AMXModXFile) || isGlobal(pc, address))
+			return false;
+		AMXModXFile file = (AMXModXFile) graph_.file();
+		if (!file.isShortString(address))
+			return false;
+		boolean isControlCharacter = file.int32FromData(address) != 0 && file.int32FromData(address - 4) == 0;
+		return isArray || isControlCharacter || file.isBetweenStrings(address);
+	}
+
+	// Collect all the places in a (nested) ternary which set the result to an address
+	// that could be a string.
+	private boolean collectStringStores(DNode temp, List<DStore> stores, int depth) throws Exception {
+		// Loops can make these refer to each other.
+		if (depth > 8)
+			return false;
+
+		for (DUse use : temp.uses()) {
+			if (use.node().type() != NodeType.Store || use.index() != 0)
+				continue;
+
+			DStore store = (DStore) use.node();
+			switch (store.rhs().type()) {
+			case TempName:
+				if (!collectStringStores(store.rhs(), stores, depth + 1))
+					return false;
+				break;
+			case Constant: {
+				long address = ((DConstant) store.rhs()).value();
+				if (address <= 0 || !graph_.file().isValidDataAddress(address)
+						|| graph_.file().lookupGlobal(address) != null
+						|| (!graph_.file().IsMaybeString(address) && graph_.file().int32FromData(address) != 0))
+					return false;
+				stores.add(store);
+				break;
+			}
+			case String:
+			case SysReq:
+			case Call:
+				break;
+			default:
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Find the strings in |func(cond ? "a" : "b")|.
+	private void visitTernaryStrings(DNode arg) throws Exception {
+		DNode temp = arg.type() == NodeType.DeclareLocal ? ((DDeclareLocal) arg).value() : arg;
+		if (temp == null || temp.type() != NodeType.TempName)
+			return;
+
+		List<DStore> stores = new LinkedList<>();
+		if (!collectStringStores(temp, stores, 0))
+			return;
+
+		// They could all just be some number, if there isn't any text.
+		boolean hasText = false;
+		for (DStore store : stores)
+			hasText |= graph_.file().IsMaybeString(((DConstant) store.rhs()).value());
+		if (!hasText)
+			return;
+
+		for (DStore store : stores)
+			store.replaceOperand(1, new DString(graph_.file().stringFromData(((DConstant) store.rhs()).value())));
+	}
+
+	// Without any info about the arguments, guess which numbers aren't addresses.
+	private boolean visitNumber(DNode arg) {
+		if (arg.type() != NodeType.DeclareLocal)
+			return false;
+		DNode value = ((DDeclareLocal) arg).value();
+		if (value == null || value.type() != NodeType.Constant)
+			return false;
+
+		DConstant constant = (DConstant) value;
+		if (constant.value() == 0) {
+			Variable first = graph_.file().lookupGlobal(0);
+			return first != null && first.type() == VariableType.Normal;
+		}
+
+		float number = Math.abs(Float.intBitsToFloat((int) constant.value()));
+		if (number < 0.001f || number > 1000000.0f || Float.isNaN(number))
+			return false;
+		constant.addType(new TypeUnit(new PawnType(CellType.Float)));
+		return true;
+	}
+
 	private void visitSignature(DNode call, Signature signature) throws Exception {
 		// This plugin was compiled without the .dbg.natives section, so there's no info
 		// about native's arguments..
 		if (signature.args() == null) {
 			for (int i = 0; i < call.numOperands(); i++) {
 				DNode arg = call.getOperand(i);
-				visitArgument(call, arg, i);
+				if (!visitNumber(arg))
+					visitArgument(call, arg, i);
 			}
 			return;
 		}
@@ -169,6 +274,9 @@ public class BackwardTypePropagation extends NodeVisitor {
 			DNode node = call.getOperand(i);
 			Argument arg = i < signature.args().length ? signature.args()[i]
 					: signature.args()[signature.args().length - 1];
+
+			if (arg.type() == VariableType.ArrayReference)
+				visitTernaryStrings(node);
 
 			// Try to detect string literals if the file is lacking debug symbols.
 			// AMXX doesn't have a String tag at all.
@@ -184,7 +292,7 @@ public class BackwardTypePropagation extends NodeVisitor {
 					DDeclareLocal localNode = (DDeclareLocal) node;
 					if (localNode.value() != null && localNode.value().type() == NodeType.Constant) {
 						DConstant constNode = (DConstant) localNode.value();
-						if (constNode.value() > 0 && graph_.file().IsMaybeString(constNode.value())) {
+						if (constNode.value() > 0 && isString(localNode.pc(), constNode.value(), !arg.generated())) {
 							call.replaceOperand(i, new DString(graph_.file().stringFromData(constNode.value())));
 							continue;
 						}
@@ -240,6 +348,8 @@ public class BackwardTypePropagation extends NodeVisitor {
 	}
 
 	private void visitArgument(DNode call, DNode arg, int index) throws Exception {
+		visitTernaryStrings(arg);
+
 		switch (arg.type()) {
 		case DeclareLocal: {
 			DDeclareLocal localNode = (DDeclareLocal) arg;
@@ -257,7 +367,7 @@ public class BackwardTypePropagation extends NodeVisitor {
 				}
 
 				// Guess a string...
-				if (graph_.file().IsMaybeString(constNode.value()))
+				if (isString(localNode.pc(), constNode.value(), false))
 					call.replaceOperand(index, new DString(graph_.file().stringFromData(constNode.value())));
 			}
 
@@ -311,7 +421,17 @@ public class BackwardTypePropagation extends NodeVisitor {
 		visitSignature(sysreq, sysreq.nativeX());
 	}
 
-	public void visit(DBinary binary) {
+	public void visit(DBinary binary) throws Exception {
+		// Strings are just arrays of numbers in AMXX. Cells which are compared with the
+		// code of a printable character are almost always text.
+		if (graph_.file() instanceof AMXModXFile && (binary.spop() == SPOpcode.eq || binary.spop() == SPOpcode.neq)
+				&& binary.lhs().type() == NodeType.Load && binary.lhs().getOperand(0).type() == NodeType.ArrayRef
+				&& binary.rhs().type() == NodeType.Constant) {
+			long character = ((DConstant) binary.rhs()).value();
+			if (character >= 32 && character < 127)
+				binary.replaceOperand(1, new DCharacter((char) character));
+		}
+
 		if (binary.spop() == SPOpcode.add && binary.usedAsReference())
 			binary.lhs().setUsedAsReference();
 
@@ -351,6 +471,10 @@ public class BackwardTypePropagation extends NodeVisitor {
 		}
 	}
 
+	public void visit(DIncDec incdec) {
+		incdec.getOperand(0).setUsedAsReference();
+	}
+
 	public void visit(DBoundsCheck check) {
 	}
 
@@ -369,7 +493,7 @@ public class BackwardTypePropagation extends NodeVisitor {
 			if (tu.kind() == TypeUnit.Kind.Array) {
 				if (load.from().type() == NodeType.ArrayRef) {
 					DArrayRef arrayref = (DArrayRef) load.from();
-					if (arrayref.abase().type() == NodeType.Global)
+					if (arrayref.abase().type() == NodeType.Global || arrayref.abase().type() == NodeType.Constant)
 						return;
 				}
 				DConstant cv = new DConstant(0);

@@ -224,34 +224,14 @@ public class BlockAnalysis {
 		}
 	}
 
-	private static boolean StrictlyDominatesADominator(LBlock from, LBlock dom) {
-		for (int i = 0; i < from.dominators().length; i++) {
-			LBlock other = from.dominators()[i];
-			if (other == from || other == dom)
-				continue;
-			for (int x = 0; x < other.dominators().length; x++) {
-				if (other.dominators()[x] == dom)
-					return true;
-			}
-		}
-		return false;
-	}
-
 	// The immediate dominator or idom of a node n is the unique node that
 	// strictly dominates n but does not strictly dominate any other node
 	// that strictly dominates n.
+	// The blocks and their dominators are sorted, so that's the last one before n itself.
 	private static void ComputeImmediateDominator(LBlock block) {
-		for (int i = 0; i < block.dominators().length; i++) {
-			LBlock dom = block.dominators()[i];
-			if (dom == block)
-				continue;
-
-			if (!StrictlyDominatesADominator(block, dom)) {
-				block.setImmediateDominator(dom);
-				return;
-			}
-		}
-		assert (false); // , "not reached"
+		LBlock[] dominators = block.dominators();
+		assert (dominators[dominators.length - 1] == block);
+		block.setImmediateDominator(dominators[dominators.length - 2]);
 	}
 
 	public static void ComputeImmediateDominators(LBlock[] blocks) {
@@ -377,11 +357,11 @@ public class BlockAnalysis {
 					continue;
 				}
 				case StoreCtrl: {
-					assert (lastConstant != null);
 					// Hack in old |goto| support.
 					LStoreCtrl sctrl = (LStoreCtrl) ins;
 					assert (sctrl.ctrlregindex() == 4); // STK = PRI
-					stack_levels_[block.id()] = (int) (lastConstant / -4);
+					// Nothing is added to FRM if there are no local variables.
+					stack_levels_[block.id()] = lastConstant == null ? 0 : (int) (lastConstant / -4);
 					break;
 				}
 				case StackAdjust: {
@@ -431,61 +411,21 @@ public class BlockAnalysis {
 		}
 	}
 
-	private static LBlock SkipContainedLoop(LBlock block, LBlock header) {
-		while (block.loop() != null && block.loop() == block) {
-			if (block.loop() != null)
-				block = block.loop();
-			if (block == header)
-				break;
-			block = block.getLoopPredecessor();
+	// A loop consists of all blocks that reach one of its backedges without passing its header.
+	private static void MarkLoop(LBlock header) {
+		Stack<LBlock> worklist = new Stack<LBlock>();
+		header.setInLoop(header);
+		for (int i = 0; i < header.numPredecessors(); i++) {
+			if (header.getPredecessor(i).id() > header.id())
+				worklist.push(header.getPredecessor(i));
 		}
-		return block;
-	}
-
-	private static class LoopBodyWorklist {
-		private Stack<LBlock> stack_ = new Stack<LBlock>();
-		private LBlock backedge_;
-
-		public LoopBodyWorklist(LBlock backedge) {
-			backedge_ = backedge;
-		}
-
-		public void scan(LBlock block) {
-			for (int i = 0; i < block.numPredecessors(); i++) {
-				LBlock pred = block.getPredecessor(i);
-
-				// Has this block already been scanned?
-				if (pred.loop() == backedge_.loop())
-					continue;
-
-				pred = SkipContainedLoop(pred, backedge_.loop());
-
-				// If this assert hits, there is probably a |break| keyword.
-				assert (pred.loop() == null || pred.loop() == backedge_.loop());
-				if (pred.loop() != null)
-					continue;
-
-				stack_.push(pred);
-			}
-		}
-
-		public boolean empty() {
-			return stack_.size() == 0;
-		}
-
-		public LBlock pop() {
-			return stack_.pop();
-		}
-	}
-
-	private static void MarkLoop(LBlock backedge) {
-		LoopBodyWorklist worklist = new LoopBodyWorklist(backedge);
-
-		worklist.scan(backedge);
 		while (!worklist.empty()) {
 			LBlock block = worklist.pop();
-			worklist.scan(block);
-			block.setInLoop(backedge.loop());
+			if (block.loop() == header)
+				continue;
+			block.setInLoop(header);
+			for (int i = 0; i < block.numPredecessors(); i++)
+				worklist.push(block.getPredecessor(i));
 		}
 	}
 
@@ -497,16 +437,16 @@ public class BlockAnalysis {
 				LBlock successor = block.getSuccessor(j);
 				if (successor.id() < block.id()) {
 					successor.setLoopHeader(block);
-					block.setInLoop(successor);
 					break;
 				}
 			}
 		}
 
+		// Outer loops come first, so blocks end up in the innermost loop.
 		for (int i = 0; i < blocks.length; i++) {
 			LBlock block = blocks[i];
 			if (block.backedge() != null)
-				MarkLoop(block.backedge());
+				MarkLoop(block);
 		}
 	}
 

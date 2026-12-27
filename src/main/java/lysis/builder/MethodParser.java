@@ -9,6 +9,7 @@ import lysis.BitConverter;
 import lysis.PawnFile;
 import lysis.builder.structure.BlockAnalysis;
 import lysis.instructions.LAddConstant;
+import lysis.instructions.LAlign;
 import lysis.instructions.LBinary;
 import lysis.instructions.LBounds;
 import lysis.instructions.LCall;
@@ -139,6 +140,14 @@ public class MethodParser {
 		return lir_.targets.get(offset);
 	}
 
+	private boolean isJumpedOver(long pc) {
+		for (long target : lir_.targets.keySet()) {
+			if (target > pc)
+				return true;
+		}
+		return false;
+	}
+
 	private int trackStack(int offset) {
 		if (offset < 0)
 			return offset;
@@ -226,6 +235,13 @@ public class MethodParser {
 
 		case idxaddr_b:
 			return new LIndexAddress(readInt32());
+
+		case align_pri:
+		case align_alt: {
+			// Number of bytes to align to. Always the size of a character.
+			readInt32();
+			return new LAlign((op == SPOpcode.align_pri) ? Register.Pri : Register.Alt);
+		}
 
 		case move_pri:
 		case move_alt: {
@@ -713,6 +729,11 @@ public class MethodParser {
 		while (pc_ < (long) file_.code().bytes().length) {
 			current_pc_ = pc_;
 			SPOpcode op = readOp();
+			// Some plugins hide a fake |proc| in code that never runs to confuse decompilers.
+			if (op == SPOpcode.proc && isJumpedOver(current_pc_)) {
+				add(new LDebugBreak());
+				continue;
+			}
 			if (op == SPOpcode.proc || op == SPOpcode.endproc)
 				break;
 			add(readInstruction(op));
@@ -816,7 +837,7 @@ public class MethodParser {
 					if (block_ != next) {
 						// Add implicit control flow to make further algorithms easier.
 						if (block_ != null) {
-							assert (!pending_.get(pending_.size() - 1).isControl());
+							assert (pending_.isEmpty() || !pending_.get(pending_.size() - 1).isControl());
 							pending_.add(new LGoto(next));
 							next.addPredecessor(block_);
 						}

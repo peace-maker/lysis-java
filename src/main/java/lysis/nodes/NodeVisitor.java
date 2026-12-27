@@ -52,7 +52,7 @@ public abstract class NodeVisitor {
 	public void visit(DSysReq sysreq) throws Exception {
 	}
 
-	public void visit(DBinary binary) {
+	public void visit(DBinary binary) throws Exception {
 	}
 
 	public void visit(DBoundsCheck check) {

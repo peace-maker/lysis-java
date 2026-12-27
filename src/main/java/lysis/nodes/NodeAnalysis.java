@@ -1,9 +1,13 @@
 package lysis.nodes;
 
+import java.nio.charset.StandardCharsets;
+
+import lysis.BitConverter;
+import lysis.PawnFile;
+import lysis.amxmodx.AMXModXFile;
 import lysis.lstructure.Scope;
 import lysis.lstructure.Signature;
 import lysis.lstructure.Variable;
-import lysis.lstructure.VariableType;
 import lysis.nodes.types.DArrayRef;
 import lysis.nodes.types.DBinary;
 import lysis.nodes.types.DCall;
@@ -20,6 +24,8 @@ import lysis.nodes.types.DStore;
 import lysis.nodes.types.DSysReq;
 import lysis.nodes.types.DUse;
 import lysis.sourcepawn.SPOpcode;
+import lysis.types.CellType;
+import lysis.types.PawnType;
 import lysis.types.TypeSet;
 import lysis.types.TypeUnit;
 
@@ -43,8 +49,8 @@ public class NodeAnalysis {
 		for (NodeList.reverse_iterator iter = block.nodes().rbegin(); iter.more();) {
 			if (iter.node().type() == NodeType.DeclareLocal) {
 				DDeclareLocal decl = (DDeclareLocal) iter.node();
-				if (decl.var() == null
-						&& (decl.uses().size() == 0 || (decl.uses().size() == 1 && decl.value() != null))) {
+				if (decl.var() == null && (decl.uses().size() == 0 || (decl.uses().size() == 1
+						&& decl.value() != null && decl.value().type() != NodeType.InlineArray))) {
 					// This was probably just a stack temporary.
 					if (decl.uses().size() == 1) {
 						DUse use = decl.uses().getFirst();
@@ -89,6 +95,15 @@ public class NodeAnalysis {
 			RemoveDeadCodeInBlock(graph.blocks(i));
 	}
 
+	private static boolean IsFloat(TypeSet ts) {
+		for (int i = 0; i < ts.numTypes(); i++) {
+			TypeUnit tu = ts.types(i);
+			if (tu.kind() == TypeUnit.Kind.Cell && tu.type().type() == CellType.Float)
+				return true;
+		}
+		return false;
+	}
+
 	private static boolean IsArray(TypeSet ts) {
 		if (ts == null)
 			return false;
@@ -104,6 +119,20 @@ public class NodeAnalysis {
 		}
 
 		return false;
+	}
+
+	// The first row of a multi-dimensional array is |x + x[0]|, without any index.
+	private static boolean IsFirstRow(DNode load, DNode abase) throws Exception {
+		if (load.type() != NodeType.Load)
+			return false;
+		DNode from = ((DLoad) load).from();
+		if (from == abase)
+			return IsArray(abase.typeSet()) || abase.type() == NodeType.ArrayRef || abase.type() == NodeType.Constant;
+		if (from.type() != NodeType.ArrayRef)
+			return false;
+		DArrayRef aref = (DArrayRef) from;
+		return aref.abase() == abase && aref.index().type() == NodeType.Constant
+				&& ((DConstant) aref.index()).value() == 0;
 	}
 
 	private static DNode GuessArrayBase(DNode op1, DNode op2) {
@@ -173,14 +202,64 @@ public class NodeAnalysis {
 		return false;
 	}
 
-	private static boolean CollapseArrayReferences(NodeBlock block) throws Exception {
+	// Arrays have no type without debug info. |x + 8| is still an array access if it's used as
+	// an address, if x is indexed somewhere else or if x is a constant, since the compiler
+	// would have calculated the sum of two numbers itself.
+	private static boolean IsUntypedArrayAccess(DBinary binary) {
+		if (binary.rhs().type() != NodeType.Constant || ((DConstant) binary.rhs()).value() % 4 != 0)
+			return false;
+		if (binary.lhs().type() == NodeType.Constant)
+			return true;
+		for (DUse use : binary.uses()) {
+			NodeType type = use.node().type();
+			if (use.index() == 0 && (type == NodeType.Load || type == NodeType.Store || type == NodeType.IncDec))
+				return true;
+		}
+		for (DUse use : binary.lhs().uses()) {
+			if (use.index() == 0 && use.node().type() == NodeType.ArrayRef)
+				return true;
+		}
+		return false;
+	}
+
+	// The address of a row is loaded from the table at the start of the array.
+	private static boolean IsUntypedRow(DNode node) throws Exception {
+		if (node.type() != NodeType.Load || node.getOperand(0).type() != NodeType.ArrayRef)
+			return false;
+		// Addresses are never stored, so this is the value of a cell.
+		for (DUse use : node.uses()) {
+			if (use.node().type() == NodeType.Store && use.index() == 1)
+				return false;
+		}
+		while (node.type() == NodeType.Load || node.type() == NodeType.ArrayRef)
+			node = node.getOperand(0);
+		return node.type() == NodeType.Constant;
+	}
+
+	// Without debug info, a cell is only known to be the address of a row if it was added
+	// to its own address. Otherwise this is just the sum of two numbers.
+	private static boolean IsUntypedCell(DNode node) throws Exception {
+		if (node.type() != NodeType.Load || node.getOperand(0).type() != NodeType.ArrayRef || node.usedAsReference())
+			return false;
+		while (node.type() == NodeType.Load || node.type() == NodeType.ArrayRef)
+			node = node.getOperand(0);
+		if (node.type() != NodeType.DeclareLocal)
+			return false;
+		Variable var = ((DDeclareLocal) node).var();
+		return var == null || (var.tag() == null && var.rttiType() == null);
+	}
+
+	private static boolean CollapseArrayReferences(NodeBlock block, boolean untyped) throws Exception {
 		boolean changed = false;
 
 		for (NodeList.reverse_iterator iter = block.nodes().rbegin(); iter.more(); iter.next()) {
 			DNode node = iter.node();
 
-			if (node.type() == NodeType.Store || node.type() == NodeType.Load) {
-				if (node.getOperand(0).type() != NodeType.ArrayRef && IsArray(node.getOperand(0).typeSet())) {
+			if (node.type() == NodeType.Store || node.type() == NodeType.Load || node.type() == NodeType.IncDec) {
+				if (node.getOperand(0).type() != NodeType.ArrayRef && node.getOperand(0).type() != NodeType.TempName
+						&& (IsArray(node.getOperand(0).typeSet())
+								|| untyped && (node.getOperand(0).type() == NodeType.Constant
+										|| IsUntypedRow(node.getOperand(0))))) {
 					DConstant index0 = new DConstant(0);
 					DArrayRef aref0 = new DArrayRef(node.getOperand(0), index0, 0);
 					block.nodes().insertBefore(node, index0);
@@ -198,12 +277,34 @@ public class NodeAnalysis {
 			if (binary.spop() != SPOpcode.add)
 				continue;
 
+			// Adding two floats is never an array index.
+			if (IsFloat(binary.lhs().typeSet()) && IsFloat(binary.rhs().typeSet()))
+				continue;
+
 			if (binary.lhs().type() == NodeType.LocalRef) {
 				assert (true);
 			}
 
+			DNode row = null;
+			if (IsFirstRow(binary.lhs(), binary.rhs()))
+				row = binary.lhs();
+			else if (IsFirstRow(binary.rhs(), binary.lhs()))
+				row = binary.rhs();
+			if (row != null) {
+				row.setUsedAsReference();
+				node.replaceAllUsesWith(row);
+				node.removeFromUseChains();
+				block.nodes().remove(iter);
+				changed = true;
+				continue;
+			}
+
 			// Check for an array index.
-			DNode abase = GuessArrayBase(binary.lhs(), binary.rhs());
+			DNode abase;
+			if (untyped)
+				abase = IsUntypedArrayAccess(binary) ? binary.lhs() : null;
+			else
+				abase = GuessArrayBase(binary.lhs(), binary.rhs());
 			if (abase == null)
 				continue;
 			DNode index = (abase == binary.lhs()) ? binary.rhs() : binary.lhs();
@@ -213,7 +314,10 @@ public class NodeAnalysis {
 				index = binary.lhs();
 			}
 
-			if (!IsReallyLikelyArrayCompute(binary, abase))
+			if (!untyped && !IsReallyLikelyArrayCompute(binary, abase))
+				continue;
+
+			if (IsUntypedCell(abase))
 				continue;
 
 			// Don't collapse stuff like
@@ -275,12 +379,13 @@ public class NodeAnalysis {
 	}
 
 	// Find adds that should really be array references.
-	public static void CollapseArrayReferences(NodeGraph graph) throws Exception {
+	// |untyped| only handles what's left after everything with type information is collapsed.
+	public static void CollapseArrayReferences(NodeGraph graph, boolean untyped) throws Exception {
 		boolean changed;
 		do {
 			changed = false;
 			for (int i = graph.numBlocks() - 1; i >= 0; i--)
-				changed |= CollapseArrayReferences(graph.blocks(i));
+				changed |= CollapseArrayReferences(graph.blocks(i), untyped);
 		} while (changed);
 	}
 
@@ -320,7 +425,8 @@ public class NodeAnalysis {
 			// g_flClassApplySpeed[client];
 			// DConstant constant = (DConstant)check;
 			// System.out.printf("constant = %d.%n", constant.value());
-			if (check.uses().size() == 1 && check.uses().get(0).node().type() == NodeType.Binary) {
+			if (check.uses().size() == 1 && check.uses().get(0).node().type() == NodeType.Binary
+					&& check.uses().get(0).node().getOperand(0) != check) {
 				return HasEnoughArrayDimensions(check.uses().get(0).node().getOperand(0), num_dims);
 			}
 
@@ -373,7 +479,9 @@ public class NodeAnalysis {
 			DNode coalesce = null;
 			if (store.rhs().type() == NodeType.Binary) {
 				DBinary rhs = (DBinary) store.rhs();
-				if (rhs.lhs().type() == NodeType.Load) {
+				// If the result is used elsewhere too, it would be calculated again there
+				// using the already changed variable.
+				if (rhs.lhs().type() == NodeType.Load && rhs.uses().size() == 1) {
 					DLoad load = (DLoad) rhs.lhs();
 					if (load.from() == store.lhs()) {
 						coalesce = rhs.rhs();
@@ -433,148 +541,111 @@ public class NodeAnalysis {
 	// new x[] = {1,2,3};
 	// Print static copys of arrays
 	// arr1 = arr2;
+	private static TypeUnit ArrayTypeOf(DNode array) {
+		if (array.typeSet().numTypes() == 0)
+			return null;
+		TypeUnit tu = array.typeSet().types(0);
+		if (tu.kind() == TypeUnit.Kind.Reference)
+			tu = tu.inner();
+		return tu.kind() == TypeUnit.Kind.Array ? tu : null;
+	}
+
+	private static DGlobal LookupArray(PawnFile file, DConstant address) {
+		Variable var = file.lookupGlobal(address.value());
+		if (var == null)
+			var = file.lookupVariable(address.pc(), address.value(), Scope.Static);
+		if (var == null)
+			return null;
+		DGlobal global = new DGlobal(var);
+		global.addType(TypeUnit.FromVariable(var));
+		return global;
+	}
+
+	// Does this literal look like a string that's exactly as long as the copied data?
+	private static boolean IsText(PawnFile file, long address, long bytes) {
+		String text = file.stringFromData(address);
+		int charSize = file instanceof AMXModXFile ? 4 : 1;
+		long size = (text.getBytes(StandardCharsets.UTF_8).length + 1) * charSize;
+		if ((size + 3) / 4 * 4 != bytes)
+			return false;
+		return text.matches("[ -~\\x80-\\ufffc]*") || text.matches("[\\x01-\\x04\t\r\n -~\\x80-\\ufffc]{4,}");
+	}
+
+	// The compiler creates a new copy of a literal each time, so only variables are used repeatedly.
+	private static boolean IsUsedOnce(PawnFile file, long address) {
+		byte[] code = file.code().bytes();
+		int uses = 0;
+		for (int i = 0; i + 4 <= code.length; i += 4) {
+			if (BitConverter.ToInt32(code, i) == address)
+				uses++;
+		}
+		return uses <= 1;
+	}
+
+	private static DNode CopiedArray(PawnFile file, DConstant address, long bytes, TypeUnit type) {
+		DGlobal global = LookupArray(file, address);
+		if (global != null)
+			return global;
+
+		DInlineArray ia = new DInlineArray(address.value(), bytes);
+		if ((type == null || type.type().type() == CellType.None) && IsText(file, address.value(), bytes))
+			ia.addType(new TypeUnit(new PawnType(CellType.Character), 1));
+		else if (type != null)
+			ia.addType(type);
+		else if (!IsUsedOnce(file, address.value()))
+			return new DGlobal(file.unnamedArray(address.value()));
+		return ia;
+	}
+
+	private static boolean IsFirstUse(DDeclareLocal local, DNode user) throws Exception {
+		for (DNode node = user.prev(); node.type() != NodeType.Sentinel; node = node.prev()) {
+			if (node == local)
+				return true;
+			for (int i = 0; i < node.numOperands(); i++) {
+				if (node.getOperand(i) == local)
+					return false;
+			}
+		}
+		return false;
+	}
+
+	// Print array copies as assignments.
 	public static void HandleMemCopys(NodeGraph graph) throws Exception {
+		PawnFile file = graph.file();
 		for (int i = 0; i < graph.numBlocks(); i++) {
 			NodeBlock block = graph.blocks(i);
-			for (NodeList.iterator iter = block.nodes().begin(); iter.more(); iter.next()) {
+			for (NodeList.iterator iter = block.nodes().begin(); iter.more();) {
 				DNode node = iter.node();
+				iter.next();
+				// Arrays passed to a call are handled in |AnalyzeHeapNode|.
+				if (node.type() != NodeType.MemCopy || node.getOperand(0).type() == NodeType.Heap)
+					continue;
 
-				if (node.type() == NodeType.MemCopy) {
-					DMemCopy mcpy = (DMemCopy) node;
-					// This is a slice of a multidimensional array copied to an array
-					// new arr1[2][10], arr2[10];
-					// arr2 = arr1[0];
-					if (mcpy.from().type() == NodeType.Load && mcpy.to().type() == NodeType.DeclareLocal) {
-						DLoad load = (DLoad) mcpy.from();
-						DDeclareLocal local = (DDeclareLocal) mcpy.to();
+				DMemCopy copy = (DMemCopy) node;
+				DNode to = copy.to();
+				DNode from = copy.from();
+				if (to.type() == NodeType.Constant) {
+					DGlobal global = LookupArray(file, (DConstant) to);
+					to = global != null ? global : new DGlobal(file.unnamedArray(((DConstant) to).value()));
+				}
+				if (from.type() == NodeType.Constant)
+					from = CopiedArray(file, (DConstant) from, copy.bytes(), ArrayTypeOf(to));
 
-						if (local.var() != null && local.var().type() == VariableType.Array) {
-							DStore store = new DStore(local, load);
-							block.nodes().insertAfter(node, store);
-						}
-					// This is a multidimensional array copied to another multidimensional array.
-					// new arr1[2][10], arr2[2][10];
-					// arr2[1] = arr1[0];
-					} else if (mcpy.from().type() == NodeType.ArrayRef && mcpy.to().type() == NodeType.Load) {
-						DArrayRef arrayref = (DArrayRef) mcpy.from();
-						DLoad load = (DLoad) mcpy.to();
-						DStore store = new DStore(load, arrayref);
-						block.nodes().insertAfter(node, store);
-					// This is an array copied to a slice of a multidimensional array.
-					// new arr1[10], arr2[1][10];
-					// arr2[0] = arr1;
-					} else if (mcpy.from().type() == NodeType.DeclareLocal && mcpy.to().type() == NodeType.ArrayRef) {
-						DDeclareLocal local = (DDeclareLocal) mcpy.from();
-						DArrayRef arrayref = (DArrayRef) mcpy.to();
-						DStore store = new DStore(local, arrayref);
-						block.nodes().insertAfter(node, store);
-					// Copy one local array into another local array.
-					// new arr1[64], arr2[64];
-					// arr2 = arr1;
-					} else if (mcpy.from().type() == NodeType.DeclareLocal && mcpy.to().type() == NodeType.DeclareLocal) {
-						DDeclareLocal local_from = (DDeclareLocal) mcpy.from();
-						DDeclareLocal local_to = (DDeclareLocal) mcpy.to();
-						
-						if (local_from.var() != null && local_from.var().type() == VariableType.Array
-						 && local_to.var() != null && local_to.var().type() == VariableType.Array) {
-							DStore store = new DStore(local_to, local_from);
-							block.nodes().insertAfter(node, store);
-						}
-					// Copy one global or static array into another.
-					} else if(mcpy.from().type() == NodeType.Constant && mcpy.to().type() == NodeType.Constant) {
-						DConstant con_from = (DConstant) mcpy.from();
-						DConstant con_to = (DConstant) mcpy.to();
-						
-						if (con_from.value() <= 0 || con_to.value() <= 0)
-							continue;
-						
-						// Try to lookup the corresponding variables.
-						Variable global_from = graph.file().lookupGlobal(con_from.value());
-						if (global_from == null)
-							global_from = graph.file().lookupVariable(con_from.pc(), con_from.value(), Scope.Static);
-						Variable global_to = graph.file().lookupGlobal(con_to.value());
-						if (global_to == null)
-							global_to = graph.file().lookupVariable(con_to.pc(), con_to.value(), Scope.Static);
-					
-						if (global_from == null || global_to == null)
-							continue;
-						
-						// Construct a local reference of the global vars.
-						DGlobal dglobal_from = new DGlobal(global_from);
-						DNode load_from = new DLoad(dglobal_from);
-						DDeclareLocal declare_from = new DDeclareLocal(con_from.pc(), load_from);
-						block.nodes().insertAfter(node, dglobal_from);
-						block.nodes().insertAfter(dglobal_from, load_from);
-						block.nodes().insertAfter(load_from, declare_from);
-						
-						DGlobal dglobal_to = new DGlobal(global_to);
-						DNode load_to = new DLoad(dglobal_to);
-						DDeclareLocal declare_to = new DDeclareLocal(con_to.pc(), load_to);
-						block.nodes().insertAfter(declare_from, dglobal_to);
-						block.nodes().insertAfter(dglobal_to, load_to);
-						block.nodes().insertAfter(load_to, declare_to);
-						
-						// Assign the arrays.
-						DStore store = new DStore(declare_to, declare_from);
-						block.nodes().insertAfter(declare_to, store);
-
-					// Copy an inline array or global variable into another array.
-					} else if (mcpy.from().type() == NodeType.Constant && mcpy.to().type() == NodeType.DeclareLocal
-							|| mcpy.from().type() == NodeType.DeclareLocal && mcpy.to().type() == NodeType.Constant) {
-						DConstant con = null;
-						DDeclareLocal local = null;
-						// Copy a constant (global variable or constant array/string) to a local variable.
-						if (mcpy.from().type() == NodeType.Constant) {
-							con = (DConstant) mcpy.from();
-							local = (DDeclareLocal) mcpy.to();
-						// Copy a local variable to a constant (most likely a global variable).
-						} else {
-							con = (DConstant) mcpy.to();
-							local = (DDeclareLocal) mcpy.from();
-						}
-
-						if (con.value() > 0 && local.var() != null && local.var().type() == VariableType.Array) {
-							// See if there is a global variable at that address.
-							Variable global = graph.file().lookupGlobal(con.value());
-							if (global == null)
-								global = graph.file().lookupVariable(con.pc(), con.value(), Scope.Static);
-							if (global == null) {
-								// This is the initialization of an inline array.
-								DInlineArray ia = new DInlineArray(con.value(), mcpy.bytes());
-								block.nodes().insertAfter(node, ia);
-
-								// Give the inline array some type information.
-								TypeUnit tu = TypeUnit.FromVariable(local.var());
-								ia.addType(tu);
-
-								// Initialization of variable array variable.
-								if (local.block().lir().id() == con.block().lir().id()) {
-									local.replaceOperand(0, ia);
-								} else {
-									DStore store = new DStore(local, ia);
-									block.nodes().insertAfter(ia, store);
-								}
-
-							} else {
-								// This is a static array copy.
-								DGlobal dglobal = new DGlobal(global);
-								DNode load = new DLoad(dglobal);
-								DDeclareLocal declare = new DDeclareLocal(con.pc(), load);
-								block.nodes().insertAfter(node, dglobal);
-								block.nodes().insertAfter(dglobal, load);
-								block.nodes().insertAfter(load, declare);
-								if (mcpy.from().type() == NodeType.Constant) {
-									// Copy from global to local variable.
-									DStore store = new DStore(local, declare);
-									block.nodes().insertAfter(declare, store);
-								} else {
-									// Copy from local to global variable.
-									DStore store = new DStore(declare, local);
-									block.nodes().insertAfter(declare, store);
-								}
-							}
-						}
-					}
+				DNode last = block.nodes().last();
+				boolean isReturned = graph.function().isStringReturn() && last.type() == NodeType.Return
+						&& last.getOperand(0) == copy.from();
+				copy.removeFromUseChains();
+				if (isReturned) {
+					// |return str;| copies the string to a hidden argument.
+					last.replaceOperand(0, from);
+					block.nodes().remove(copy);
+				} else if (from.type() == NodeType.InlineArray && to.type() == NodeType.DeclareLocal
+						&& IsFirstUse((DDeclareLocal) to, copy)) {
+					// This is the initialization of the array.
+					to.replaceOperand(0, from);
+					block.nodes().remove(copy);
+				} else {
+					block.replace(copy, new DStore(to, from));
 				}
 			}
 		}

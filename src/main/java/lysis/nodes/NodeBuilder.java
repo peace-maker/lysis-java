@@ -7,7 +7,9 @@ import java.util.LinkedList;
 
 import lysis.PawnFile;
 import lysis.StupidWrapper;
+import lysis.amxmodx.AMXModXFile;
 import lysis.instructions.LAddConstant;
+import lysis.instructions.LAlign;
 import lysis.instructions.LBinary;
 import lysis.instructions.LBounds;
 import lysis.instructions.LCall;
@@ -69,6 +71,7 @@ import lysis.nodes.types.DArrayRef;
 import lysis.nodes.types.DBinary;
 import lysis.nodes.types.DBoundsCheck;
 import lysis.nodes.types.DCall;
+import lysis.nodes.types.DCallNode;
 import lysis.nodes.types.DConstant;
 import lysis.nodes.types.DDeclareLocal;
 import lysis.nodes.types.DDeclareStatic;
@@ -102,6 +105,25 @@ public class NodeBuilder {
 		blocks_ = new NodeBlock[graph_.blocks.length];
 		for (int i = 0; i < graph_.blocks.length; i++)
 			blocks_[i] = new NodeBlock(graph_.blocks[i]);
+	}
+
+	// Normal variables and references have their own opcodes, so variables without debug
+	// info are arrays if they are accessed through their address.
+	// Newer SourcePawn compilers don't have the reference opcodes anymore.
+	private DNode firstCell(NodeBlock block, DNode address) throws Exception {
+		boolean isArgument = address.type() == NodeType.Load;
+		DNode base = isArgument ? address.getOperand(0) : address;
+		if (!(file_ instanceof AMXModXFile) || base.type() != NodeType.DeclareLocal
+				|| isArgument != ((DDeclareLocal) base).offset() > 0)
+			return address;
+		Variable var = file_.lookupVariable(((DDeclareLocal) base).pc(), ((DDeclareLocal) base).offset());
+		if (var != null && var.tag() != null)
+			return address;
+		DConstant index = new DConstant(0);
+		DArrayRef aref = new DArrayRef(address, index);
+		block.add(index);
+		block.add(aref);
+		return aref;
 	}
 
 	public void traverse(NodeBlock block) throws Exception {
@@ -211,6 +233,11 @@ public class NodeBuilder {
 			case Pop: {
 				LPop ins = (LPop) uins;
 				DNode node = block.stack().popAsTemp();
+				// Functions returning an array get a heap address to write the result to
+				// as a hidden parameter. It's popped as the result of the call.
+				if (ins.reg() == Register.Pri && node.type() == NodeType.Heap
+						&& block.stack().pri() instanceof DCallNode)
+					node = block.stack().pri();
 				block.stack().set(ins.reg(), node);
 				break;
 			}
@@ -396,14 +423,40 @@ public class NodeBuilder {
 				break;
 			}
 
+			case Align: {
+				// The address is about to be used to access a single character of a
+				// packed array: |array{index}|
+				LAlign ins = (LAlign) uins;
+				DNode address = block.stack().reg(ins.reg());
+				// Some plugins start their functions with a useless |align.pri -1|.
+				if (address == null)
+					break;
+				DNode abase = address;
+				DNode index;
+				if (address.type() == NodeType.ArrayRef && ((DArrayRef) address).shift() == 0) {
+					abase = ((DArrayRef) address).abase();
+					index = ((DArrayRef) address).index();
+				} else if (address.type() == NodeType.Binary && ((DBinary) address).spop() == SPOpcode.add) {
+					abase = ((DBinary) address).lhs();
+					index = ((DBinary) address).rhs();
+				} else {
+					index = new DConstant(0);
+					block.add(index);
+				}
+				DArrayRef aref = new DArrayRef(abase, index, 0, true);
+				block.add(aref);
+				block.stack().set(ins.reg(), aref);
+				break;
+			}
+
 			case Store: {
-				DStore store = new DStore(block.stack().alt(), block.stack().pri());
+				DStore store = new DStore(firstCell(block, block.stack().alt()), block.stack().pri());
 				block.add(store);
 				break;
 			}
 
 			case Load: {
-				DLoad load = new DLoad(block.stack().pri());
+				DLoad load = new DLoad(firstCell(block, block.stack().pri()));
 				block.stack().set(Register.Pri, load);
 				block.add(load);
 				break;
@@ -421,13 +474,13 @@ public class NodeBuilder {
 			}
 
 			case IncI: {
-				DIncDec inc = new DIncDec(block.stack().pri(), 1);
+				DIncDec inc = new DIncDec(firstCell(block, block.stack().pri()), 1);
 				block.add(inc);
 				break;
 			}
 
 			case DecI: {
-				DIncDec dec = new DIncDec(block.stack().pri(), -1);
+				DIncDec dec = new DIncDec(firstCell(block, block.stack().pri()), -1);
 				block.add(dec);
 				break;
 			}
@@ -616,16 +669,7 @@ public class NodeBuilder {
 				Variable global = file_.lookupGlobal(ins.address());
 				if (global == null)
 					global = file_.lookupVariable(ins.pc(), ins.address(), Scope.Static);
-				DNode dglobal = new DGlobal(global);
-
-				DLoad load = new DLoad(dglobal);
-				DConstant val = new DConstant(1);
-				DBinary add = new DBinary(SPOpcode.add, load, val);
-				DStore store = new DStore(dglobal, add);
-				block.add(load);
-				block.add(val);
-				block.add(add);
-				block.add(store);
+				block.add(new DIncDec(new DGlobal(global), 1));
 				break;
 			}
 
@@ -634,16 +678,7 @@ public class NodeBuilder {
 				Variable global = file_.lookupGlobal(ins.address());
 				if (global == null)
 					global = file_.lookupVariable(ins.pc(), ins.address(), Scope.Static);
-				DNode dglobal = new DGlobal(global);
-
-				DLoad load = new DLoad(dglobal);
-				DConstant val = new DConstant(1);
-				DBinary sub = new DBinary(SPOpcode.sub, load, val);
-				DStore store = new DStore(dglobal, sub);
-				block.add(load);
-				block.add(val);
-				block.add(sub);
-				block.add(store);
+				block.add(new DIncDec(new DGlobal(global), -1));
 				break;
 			}
 
@@ -764,13 +799,8 @@ public class NodeBuilder {
 				LStoreCtrl ins = (LStoreCtrl) uins;
 				assert (ins.ctrlregindex() == 4); // STK = PRI
 				DNode pri = block.stack().pri();
-				assert (pri.type() == NodeType.Binary);
-
-				DBinary add = (DBinary) pri;
-				assert (add.lhs().type() == NodeType.Constant && add.rhs().type() == NodeType.Constant);
-				DConstant frm = (DConstant) add.lhs();
-				assert (frm.value() == 0);
-				DConstant stkadjust = (DConstant) add.rhs();
+				// Nothing is added to FRM if there are no local variables.
+				DConstant stkadjust = (DConstant) (pri.type() == NodeType.Binary ? pri.getOperand(1) : pri);
 				assert (stkadjust.value() <= 0);
 				assert (stkadjust.value() % 4 == 0);
 				// Add the missing amount of stack slots.

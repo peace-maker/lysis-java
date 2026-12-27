@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.util.Arrays;
 import java.util.LinkedList;
+import java.util.TreeMap;
 
 import lysis.amxmodx.AMXModXFile;
 import lysis.lstructure.Argument;
@@ -22,6 +23,7 @@ public abstract class PawnFile {
 	protected Public[] publics_;
 	protected Variable[] globals_;
 	protected Variable[] variables_ = new Variable[0];
+	private TreeMap<Long, Variable> unnamedArrays_ = new TreeMap<>();
 	protected Tag[] tags_;
 
 	protected Code code_;
@@ -252,8 +254,95 @@ public abstract class PawnFile {
 		}
 
 		globals_ = Arrays.copyOf(globals_, globals_.length + 1);
-		globals_[globals_.length - 1] = new Variable(addr, 0, null, 0, code().bytes().length, VariableType.Normal,
-				Scope.Global, "g_var" + Long.toHexString(addr), null);
+		globals_[globals_.length - 1] = unnamedGlobal(addr);
+	}
+
+	// Without debug info variables are only known by their address.
+	private Variable unnamedGlobal(long addr) {
+		return new Variable(addr, 0, null, 0, code().bytes().length, VariableType.Normal, Scope.Global,
+				"g_var" + Long.toHexString(addr), null);
+	}
+
+	// Arrays without debug info are only found while the functions using them are printed.
+	public Variable unnamedArray(long addr) {
+		return unnamedArrays_.computeIfAbsent(addr, this::unnamedGlobal);
+	}
+
+	public void addUnnamedArrays() {
+		unnamedArrays_.keySet().removeIf(addr -> !isValidDataAddress(addr));
+		int numGlobals = globals_.length;
+		globals_ = Arrays.copyOf(globals_, numGlobals + unnamedArrays_.size());
+		for (Variable array : unnamedArrays_.values())
+			globals_[numGlobals++] = array;
+		for (Variable array : unnamedArrays_.values())
+			array.setDims(guessDims(array.address()));
+	}
+
+	// Variables are right next to each other, so this is also the end of the variable at |addr|.
+	public long nextVariable(long addr) {
+		long next = DAT().length;
+		for (Variable[] variables : new Variable[][] { globals_, variables_ }) {
+			for (Variable var : variables) {
+				if (var.scope() != Scope.Local && var.address() > addr)
+					next = Math.min(next, var.address());
+			}
+		}
+		return next;
+	}
+
+	// Arrays with more than one dimension start with a table of the offsets to their rows.
+	private Dimension[] guessDims(long addr) {
+		LinkedList<Dimension> dims = new LinkedList<>();
+		long end = nextVariable(addr);
+		long table = addr;
+		int size = int32FromData(addr) / 4;
+		int rows = size;
+		while (isRowTable(table, rows, end)) {
+			dims.add(new Dimension(size));
+			size = rowSize(table, rows, end);
+			table += rows * 4;
+			rows *= size;
+		}
+		if (dims.isEmpty())
+			size = (int) (firstLiteral(addr, end) - addr) / 4;
+		dims.add(new Dimension(size));
+		return dims.toArray(new Dimension[0]);
+	}
+
+	// String literals are stored behind the variables, so the last array would seem to contain them.
+	private long firstLiteral(long start, long end) {
+		byte[] code = code().bytes();
+		for (int i = 0; i + 4 <= code.length; i += 4) {
+			long address = BitConverter.ToInt32(code, i);
+			if (address > start && address < end && address % 4 == 0 && IsMaybeString(address))
+				end = address;
+		}
+		return end;
+	}
+
+	private boolean isRowTable(long table, int rows, long end) {
+		if (rows < 1 || table + rows * 4L >= end || int32FromData(table) != rows * 4)
+			return false;
+		for (int i = 1; i < rows; i++) {
+			long row = rowAddress(table, i);
+			if (row <= rowAddress(table, i - 1) || row >= end || row % 4 != 0)
+				return false;
+		}
+		return true;
+	}
+
+	private long rowAddress(long table, int row) {
+		return table + row * 4 + int32FromData(table + row * 4);
+	}
+
+	// Zero if the rows have different sizes: new x[][] = {"a", "abc"};
+	private int rowSize(long table, int rows, long end) {
+		long size = (rows == 1 ? firstLiteral(table, end) : rowAddress(table, 1)) - rowAddress(table, 0);
+		for (int i = 2; i < rows; i++) {
+			if (rowAddress(table, i) - rowAddress(table, i - 1) != size)
+				return 0;
+		}
+		return (int) size / 4;
 	}
 
 	public Function[] functions() {

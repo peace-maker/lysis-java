@@ -4,9 +4,12 @@ import java.io.*;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Set;
 import java.util.Stack;
+import java.util.TreeSet;
 import java.util.zip.Inflater;
 
 import lysis.BitConverter;
@@ -46,6 +49,8 @@ public class AMXModXFile extends PawnFile {
 	public final static byte IDENT_VARARGS = 11;
 
 	private final static long Q_USER_TAG_STRING = 100500;
+
+	private Set<Long> betweenStrings_;
 
 	public class PluginHeader {
 		public byte cellsize;
@@ -99,8 +104,8 @@ public class AMXModXFile extends PawnFile {
 
 	private Variable[] allvars_;
 	private Tag stringTag;
-	private Automation[] automations_;
-	private State[] states_;
+	private Automation[] automations_ = new Automation[0];
+	private State[] states_ = new State[0];
 
 	public AMXModXFile(byte[] binary) throws Exception {
 		ExtendedDataInputStream reader = new ExtendedDataInputStream(new ByteArrayInputStream(binary));
@@ -284,8 +289,12 @@ public class AMXModXFile extends PawnFile {
 			r.close();
 		}
 
+		// Some plugins are still flagged as having debug info after it was removed.
+		boolean hasDebugInfo = binary.length >= amx.hea + AMX_DEBUG_HDR.SIZE
+				&& new ExtendedDataInputStream(new ByteArrayInputStream(binary, amx.hea + 4, 2)).ReadUInt16() == AMX_DBG_MAGIC;
+
 		// Debug stuff.
-		if (amx.file_version >= MIN_DEBUG_FILE_VERSION && (amx.flags & AMX_FLAG_DEBUG) == AMX_FLAG_DEBUG) {
+		if (amx.file_version >= MIN_DEBUG_FILE_VERSION && (amx.flags & AMX_FLAG_DEBUG) == AMX_FLAG_DEBUG && hasDebugInfo) {
 			ExtendedDataInputStream r = new ExtendedDataInputStream(
 					new ByteArrayInputStream(binary, amx.hea, AMX_DEBUG_HDR.SIZE));
 			AMX_DEBUG_HDR dbg = new AMX_DEBUG_HDR();
@@ -300,9 +309,6 @@ public class AMXModXFile extends PawnFile {
 			dbg.tags = r.ReadInt16();
 			dbg.automatons = r.ReadInt16();
 			dbg.states = r.ReadInt16();
-
-			if (dbg.magic != AMX_DBG_MAGIC)
-				throw new Exception("unrecognized debug magic");
 
 			r = new ExtendedDataInputStream(
 					new ByteArrayInputStream(binary, amx.hea + AMX_DEBUG_HDR.SIZE, dbg.size - AMX_DEBUG_HDR.SIZE));
@@ -713,7 +719,7 @@ public class AMXModXFile extends PawnFile {
 
 	@Override
 	public boolean IsMaybeString(long address) {
-		if (!isValidDataAddress(address))
+		if (address % 4 != 0 || !isValidDataAddress(address))
 			return false;
 
 		// See if we're in the middle of a string.
@@ -726,17 +732,63 @@ public class AMXModXFile extends PawnFile {
 		}
 
 		int len = 0;
+		int cell = 0;
+		int lastChar = 0;
 		for (; address < DAT().length; address += 4, len++) {
-			int cell = BitConverter.ToInt32(DAT(), (int) address);
+			cell = BitConverter.ToInt32(DAT(), (int) address);
 
 			if (cell == 0)
 				break;
 
 			if (!Character.isValidCodePoint(cell))
 				return false;
+			lastChar = cell;
 		}
 
-		return len > 1;
+		// Only accept printable characters if there is just one.
+		return len > 1 || (len == 1 && lastChar >= 32 && lastChar < 127);
+	}
+
+	// Empty strings and single control characters like the chat color codes.
+	public boolean isShortString(long address) {
+		if (address % 4 != 0 || !isValidDataAddress(address) || lookupGlobal(address) != null)
+			return false;
+		int cell = int32FromData(address);
+		return cell == 0 || (cell > 0 && cell < 32 && isValidDataAddress(address + 4) && int32FromData(address + 4) == 0);
+	}
+
+	// The compiler stores the strings one after another, so whatever is used in the code and fits right between two strings is a string.
+	public boolean isBetweenStrings(long address) {
+		if (betweenStrings_ == null) {
+			betweenStrings_ = new HashSet<>();
+			TreeSet<Long> used = new TreeSet<>();
+			for (int i = 0; i + 4 <= code().bytes().length; i += 4)
+				used.add((long) BitConverter.ToInt32(code().bytes(), i));
+
+			List<Long> pending = new LinkedList<>();
+			boolean afterString = false;
+			long end = 0;
+			for (long start : used.tailSet(4L)) {
+				boolean isString = IsMaybeString(start) && lookupGlobal(start) == null;
+				if (start < end || (!isString && !isShortString(start)))
+					continue;
+				if (start != end) {
+					pending.clear();
+					afterString = false;
+				}
+				if (isString) {
+					betweenStrings_.addAll(pending);
+					pending.clear();
+					afterString = true;
+				} else if (afterString) {
+					pending.add(start);
+				}
+				for (end = start; isValidDataAddress(end) && int32FromData(end) != 0;)
+					end += 4;
+				end += 4;
+			}
+		}
+		return betweenStrings_.contains(address);
 	}
 
 	// https://github.com/alliedmodders/amxmodx/blob/e95099817b1383fe5d9c797f761017a862fa8a97/amxmodx/amx.cpp#L786
